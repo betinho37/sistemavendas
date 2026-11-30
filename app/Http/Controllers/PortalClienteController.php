@@ -28,7 +28,7 @@ class PortalClienteController extends Controller
 
         $dados = $request->validate([
             'parcela_id' => ['required', 'integer'],
-            'valor' => ['required', 'numeric', 'gt:0'],
+            'qtd_parcelas' => ['required', 'integer', 'min:1'],
             'data_pagamento' => ['required', 'date'],
             'comprovante' => [
                 'required',
@@ -48,31 +48,57 @@ class PortalClienteController extends Controller
 
         $contrato = $parcela->contrato;
 
-        // Calcula o saldo total de todas as parcelas do contrato.
-        $saldoContrato = 0;
+        // Ordena as parcelas e calcula o saldo de cada uma.
+        $parcelasAbertas = $contrato->parcelas
+            ->sortBy('numero')
+            ->filter(function ($item) {
+                $pago = (float) $item->pagamentos->sum('valor');
+                $saldo = max(0, (float) $item->valor - $pago);
 
-        foreach ($contrato->parcelas as $item) {
-            $totalPago = (float) $item->pagamentos->sum('valor');
+                return $saldo > 0.009;
+            })
+            ->values();
 
-            $saldoContrato += max(
-                0,
-                (float) $item->valor - $totalPago
-            );
-        }
-
-        $valorSolicitado = round((float) $dados['valor'], 2);
-        $saldoContrato = round($saldoContrato, 2);
-
-        if ($valorSolicitado > $saldoContrato) {
+        if ($parcelasAbertas->isEmpty()) {
             throw ValidationException::withMessages([
-                'valor' => 'O valor informado ultrapassa o saldo total do contrato. Saldo disponível: R$ '
-                    . number_format($saldoContrato, 2, ',', '.') . '.',
+                'qtd_parcelas' => 'Este contrato já está totalmente quitado.',
             ]);
         }
 
-        if ($saldoContrato <= 0) {
+        // O pagamento começa sempre pela parcela aberta mais antiga.
+        if ((int) $parcelasAbertas->first()->id !== (int) $parcela->id) {
             throw ValidationException::withMessages([
-                'valor' => 'Este contrato já está totalmente quitado.',
+                'parcela_id' => 'Atualize a página para enviar o pagamento.',
+            ]);
+        }
+
+        $quantidade = (int) $dados['qtd_parcelas'];
+
+        if ($quantidade > $parcelasAbertas->count()) {
+            throw ValidationException::withMessages([
+                'qtd_parcelas' => 'A quantidade escolhida ultrapassa as parcelas restantes.',
+            ]);
+        }
+
+        // Soma o saldo das parcelas escolhidas.
+        $parcelasSelecionadas = $parcelasAbertas->take($quantidade);
+
+        $valorSolicitado = 0;
+
+        foreach ($parcelasSelecionadas as $item) {
+            $pago = (float) $item->pagamentos->sum('valor');
+
+            $valorSolicitado += max(
+                0,
+                (float) $item->valor - $pago
+            );
+        }
+
+        $valorSolicitado = round($valorSolicitado, 2);
+
+        if ($valorSolicitado <= 0) {
+            throw ValidationException::withMessages([
+                'qtd_parcelas' => 'Não foi possível calcular o valor das parcelas.',
             ]);
         }
 
@@ -97,7 +123,11 @@ class PortalClienteController extends Controller
 
         return back()->with(
             'success',
-            'Comprovante enviado! Aguarde a confirmação do pagamento.'
+            'Comprovante enviado! Valor de R$ '
+                . number_format($valorSolicitado, 2, ',', '.')
+                . ' referente a '
+                . $quantidade
+                . ' parcela(s). Aguarde a confirmação.'
         );
     }
 
@@ -124,11 +154,16 @@ class PortalClienteController extends Controller
 
         $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView(
             'pagamentos.recibo',
-            compact('pagamento', 'parcela', 'contrato', 'cliente',
-                'totalRecebido', 'saldoRestante')
+            compact(
+                'pagamento',
+                'parcela',
+                'contrato',
+                'cliente',
+                'totalRecebido',
+                'saldoRestante'
+            )
         );
 
         return $pdf->download("recibo_pagamento_{$pagamento->id}.pdf");
     }
-
 }

@@ -565,8 +565,7 @@
     {{-- PAGINAÇÃO --}}
     @if($contratos->hasPages())
         <div class="contratos-paginacao">
-            {{ $contratos->links() }}
-        </div>
+{{ $contratos->appends(request()->query())->links('pagination::bootstrap-5') }}        </div>
     @endif
 
     <small class="contratos-rodape">

@@ -17,7 +17,7 @@ use App\Http\Controllers\AuditoriaController;
 use App\Http\Controllers\ClientePortalController;
 use App\Http\Controllers\SolicitacaoPagamentoAdminController;
 use App\Http\Controllers\UsuarioAdminController;
-
+use App\Http\Controllers\BackupController;
 
 
 Route::get('/', function () {
@@ -38,6 +38,20 @@ Route::post('/portal/{token}/solicitacoes', [\App\Http\Controllers\PortalCliente
     ->name('portal.cliente.solicitacoes.store');
 
 Route::middleware('auth')->group(function () {
+
+
+// Backup e restauração - acesso exclusivo de administrador
+Route::get('/admin/backup', [BackupController::class, 'index'])
+    ->name('admin.backup.index');
+
+Route::get('/admin/backup/exportar', [BackupController::class, 'exportar'])
+    ->name('admin.backup.exportar');
+
+    Route::post('/admin/backup/analisar', [BackupController::class, 'analisar'])
+    ->name('admin.backup.analisar');
+Route::post('/admin/backup/restaurar', [BackupController::class, 'restaurar'])
+    ->name('admin.backup.restaurar');
+
 // ADMINISTRAÇÃO DE USUÁRIOS
 Route::get('/admin/usuarios', [UsuarioAdminController::class, 'index'])
     ->name('admin.usuarios.index');
