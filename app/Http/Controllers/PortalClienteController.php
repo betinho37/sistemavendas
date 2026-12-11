@@ -5,7 +5,10 @@ namespace App\Http\Controllers;
 use App\Models\Cliente;
 use App\Models\Parcela;
 use App\Models\SolicitacaoPagamento;
+use App\Services\SaldoParcelasService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 
 class PortalClienteController extends Controller
@@ -20,15 +23,18 @@ class PortalClienteController extends Controller
         return view('portal-cliente.show', compact('cliente'));
     }
 
-    public function store(Request $request, string $token)
-    {
+    public function store(
+        Request $request,
+        string $token,
+        SaldoParcelasService $saldoService
+    ) {
         $cliente = Cliente::where('portal_token', $token)
             ->where('portal_ativo', true)
             ->firstOrFail();
 
         $dados = $request->validate([
             'parcela_id' => ['required', 'integer'],
-            'qtd_parcelas' => ['required', 'integer', 'min:1'],
+            'valor' => ['required', 'numeric', 'gt:0', 'decimal:0,2'],
             'data_pagamento' => ['required', 'date'],
             'comprovante' => [
                 'required',
@@ -39,95 +45,115 @@ class PortalClienteController extends Controller
             'observacao' => ['nullable', 'string', 'max:1000'],
         ]);
 
-        $parcela = Parcela::whereKey($dados['parcela_id'])
-            ->whereHas('contrato', function ($query) use ($cliente) {
-                $query->where('cliente_id', $cliente->id);
-            })
-            ->with('contrato.parcelas.pagamentos')
-            ->firstOrFail();
+        $caminho = null;
 
-        $contrato = $parcela->contrato;
+        try {
+            $solicitacao = DB::transaction(
+                function () use (
+                    $dados,
+                    $cliente,
+                    $request,
+                    $saldoService,
+                    &$caminho
+                ) {
+                    $parcelaInicial = Parcela::whereKey($dados['parcela_id'])
+                        ->whereHas('contrato', function ($query) use ($cliente) {
+                            $query->where('cliente_id', $cliente->id);
+                        })
+                        ->firstOrFail();
 
-        // Ordena as parcelas e calcula o saldo de cada uma.
-        $parcelasAbertas = $contrato->parcelas
-            ->sortBy('numero')
-            ->filter(function ($item) {
-                $pago = (float) $item->pagamentos->sum('valor');
-                $saldo = max(0, (float) $item->valor - $pago);
+                    // Bloqueia o contrato para serializar solicitações
+                    // e aprovações referentes ao mesmo contrato.
+                    $contrato = \App\Models\Contrato::whereKey(
+                        $parcelaInicial->contrato_id
+                    )->lockForUpdate()->firstOrFail();
 
-                return $saldo > 0.009;
-            })
-            ->values();
+                    $parcelas = Parcela::where('contrato_id', $contrato->id)
+                        ->orderBy('data_vencimento')
+                        ->orderBy('numero')
+                        ->lockForUpdate()
+                        ->get()
+                        ->values();
 
-        if ($parcelasAbertas->isEmpty()) {
-            throw ValidationException::withMessages([
-                'qtd_parcelas' => 'Este contrato já está totalmente quitado.',
-            ]);
-        }
+                    $indiceOrigem = $parcelas->search(
+                        fn ($item) => (int) $item->id === (int) $parcelaInicial->id
+                    );
 
-        // O pagamento começa sempre pela parcela aberta mais antiga.
-        if ((int) $parcelasAbertas->first()->id !== (int) $parcela->id) {
-            throw ValidationException::withMessages([
-                'parcela_id' => 'Atualize a página para enviar o pagamento.',
-            ]);
-        }
+                    if ($indiceOrigem === false) {
+                        throw ValidationException::withMessages([
+                            'parcela_id' => 'Parcela não encontrada neste contrato.',
+                        ]);
+                    }
 
-        $quantidade = (int) $dados['qtd_parcelas'];
+                    // Calcula pagamentos e reservas pendentes
+                    // distribuindo cada reserva pelas parcelas seguintes.
+                    $saldosDisponiveis = $saldoService->saldosDisponiveis(
+                        $parcelas
+                    );
 
-        if ($quantidade > $parcelasAbertas->count()) {
-            throw ValidationException::withMessages([
-                'qtd_parcelas' => 'A quantidade escolhida ultrapassa as parcelas restantes.',
-            ]);
-        }
+                    $parcelasSeguintes = $parcelas->slice($indiceOrigem);
 
-        // Soma o saldo das parcelas escolhidas.
-        $parcelasSelecionadas = $parcelasAbertas->take($quantidade);
+                    $saldoDisponivelCentavos = 0;
 
-        $valorSolicitado = 0;
+                    foreach ($parcelasSeguintes as $item) {
+                        $saldoDisponivelCentavos +=
+                            $saldosDisponiveis[$item->id] ?? 0;
+                    }
 
-        foreach ($parcelasSelecionadas as $item) {
-            $pago = (float) $item->pagamentos->sum('valor');
+                    $valorSolicitadoCentavos = (int) round(
+                        (float) $dados['valor'] * 100
+                    );
 
-            $valorSolicitado += max(
-                0,
-                (float) $item->valor - $pago
+                    if ($saldoDisponivelCentavos <= 0) {
+                        throw ValidationException::withMessages([
+                            'parcela_id' => 'Não existe saldo disponível a partir desta parcela.',
+                        ]);
+                    }
+
+                    if ($valorSolicitadoCentavos > $saldoDisponivelCentavos) {
+                        throw ValidationException::withMessages([
+                            'valor' => 'O valor ultrapassa o saldo disponível, considerando pagamentos e solicitações pendentes: R$ '
+                                . number_format(
+                                    $saldoDisponivelCentavos / 100,
+                                    2,
+                                    ',',
+                                    '.'
+                                ),
+                        ]);
+                    }
+
+                    $caminho = $request->file('comprovante')
+                        ->store('solicitacoes-pagamento', 'local');
+
+                    if (!$caminho) {
+                        throw new \RuntimeException(
+                            'Não foi possível salvar o comprovante.'
+                        );
+                    }
+
+                    return SolicitacaoPagamento::create([
+                        'parcela_id' => $parcelaInicial->id,
+                        'valor' => $valorSolicitadoCentavos / 100,
+                        'data_pagamento' => $dados['data_pagamento'],
+                        'comprovante' => $caminho,
+                        'observacao' => $dados['observacao'] ?? null,
+                        'status' => 'pendente',
+                    ]);
+                }
             );
+        } catch (\Throwable $e) {
+            if ($caminho) {
+                Storage::disk('local')->delete($caminho);
+            }
+
+            throw $e;
         }
-
-        $valorSolicitado = round($valorSolicitado, 2);
-
-        if ($valorSolicitado <= 0) {
-            throw ValidationException::withMessages([
-                'qtd_parcelas' => 'Não foi possível calcular o valor das parcelas.',
-            ]);
-        }
-
-        $caminho = $request->file('comprovante')
-            ->store('solicitacoes-pagamento', 'local');
-
-        if (!$caminho) {
-            return back()->with(
-                'error',
-                'Não foi possível salvar o comprovante.'
-            );
-        }
-
-        SolicitacaoPagamento::create([
-            'parcela_id' => $parcela->id,
-            'valor' => $valorSolicitado,
-            'data_pagamento' => $dados['data_pagamento'],
-            'comprovante' => $caminho,
-            'observacao' => $dados['observacao'] ?? null,
-            'status' => 'pendente',
-        ]);
 
         return back()->with(
             'success',
             'Comprovante enviado! Valor de R$ '
-                . number_format($valorSolicitado, 2, ',', '.')
-                . ' referente a '
-                . $quantidade
-                . ' parcela(s). Aguarde a confirmação.'
+                . number_format((float) $solicitacao->valor, 2, ',', '.')
+                . '. Aguarde a confirmação do administrador.'
         );
     }
 
@@ -141,16 +167,19 @@ class PortalClienteController extends Controller
             'parcela.contrato.cliente',
             'parcela.pagamentos',
         ])
-        ->whereKey($pagamentoId)
-        ->whereHas('parcela.contrato', function ($query) use ($cliente) {
-            $query->where('cliente_id', $cliente->id);
-        })
-        ->firstOrFail();
+            ->whereKey($pagamentoId)
+            ->whereHas('parcela.contrato', function ($query) use ($cliente) {
+                $query->where('cliente_id', $cliente->id);
+            })
+            ->firstOrFail();
 
         $parcela = $pagamento->parcela;
         $contrato = $parcela->contrato;
         $totalRecebido = (float) $parcela->pagamentos->sum('valor');
-        $saldoRestante = max(0, (float) $parcela->valor - $totalRecebido);
+        $saldoRestante = max(
+            0,
+            (float) $parcela->valor - $totalRecebido
+        );
 
         $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView(
             'pagamentos.recibo',
